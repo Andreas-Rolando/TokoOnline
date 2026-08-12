@@ -1,0 +1,729 @@
+// Skema database — PRD_1.md Bagian 3
+// Uang selalu INTEGER rupiah. Timestamp selalu UTC (ditampilkan Asia/Jakarta di UI).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────────────────────
+// Enums
+// ─────────────────────────────────────────────────────────────
+
+enum ProductStatus {
+  draft
+  active
+  archived
+}
+
+enum TaxClass {
+  standard
+  luxury
+  exempt
+}
+
+enum CollectionType {
+  manual
+  rule
+}
+
+enum InventoryReason {
+  restock
+  sale
+  return
+  adjustment
+  damage
+  correction
+  transfer
+}
+
+enum OrderStatus {
+  pending_payment
+  paid
+  processing
+  waiting_stock
+  shipped
+  delivered
+  completed
+  cancelled
+  refunded
+  stock_shortfall
+  expired
+}
+
+enum FulfillmentType {
+  ready
+  preorder
+  mixed
+}
+
+enum PaymentStatus {
+  pending
+  settled
+  failed
+  expired
+  refunded
+}
+
+enum PromotionType {
+  percentage
+  fixed_amount
+  free_shipping
+}
+
+enum PromotionAppliesTo {
+  all
+  category
+  product
+  collection
+}
+
+enum AdminRole {
+  owner
+  manager
+  staff
+}
+
+enum ReviewStatus {
+  pending
+  approved
+  rejected
+}
+
+enum RefundRequestStatus {
+  requested
+  approved
+  rejected
+  transferred
+  confirmed
+}
+
+enum ThemeStatus {
+  draft
+  published
+}
+
+// ─────────────────────────────────────────────────────────────
+// 3.1 Katalog
+// ─────────────────────────────────────────────────────────────
+
+model Category {
+  id       Int        @id @default(autoincrement())
+  parentId Int?       @map("parent_id")
+  parent   Category?  @relation("CategoryToCategory", fields: [parentId], references: [id], onDelete: SetNull)
+  children Category[] @relation("CategoryToCategory")
+  name     String
+  slug     String     @unique
+  position Int        @default(0)
+  isActive Boolean    @default(true) @map("is_active")
+
+  products Product[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("categories")
+}
+
+model Product {
+  id              Int           @id @default(autoincrement())
+  name            String
+  slug            String        @unique
+  descriptionHtml String?       @map("description_html")
+  categoryId      Int?          @map("category_id")
+  category        Category?     @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  status          ProductStatus @default(draft)
+  taxClass        TaxClass      @default(standard) @map("tax_class")
+  seoTitle        String?       @map("seo_title")
+  seoDescription  String?       @map("seo_description")
+  // Generated STORED column, dibuat lewat migration.sql manual (20260811000001_search_indexes).
+  // Unsupported supaya Prisma tidak mencoba mengelola/menghapusnya di migrate dev berikutnya.
+  searchVector    Unsupported("tsvector")? @map("search_vector")
+
+  options         ProductOption[]
+  variants        Variant[]
+  images          ProductImage[]
+  collectionLinks CollectionProduct[]
+  reviews         Review[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([categoryId])
+  @@index([status])
+  @@map("products")
+}
+
+model ProductOption {
+  id        Int     @id @default(autoincrement())
+  productId Int     @map("product_id")
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  name      String
+  position  Int     @default(0)
+
+  values ProductOptionValue[]
+
+  @@index([productId])
+  @@map("product_options")
+}
+
+model ProductOptionValue {
+  id       Int           @id @default(autoincrement())
+  optionId Int           @map("option_id")
+  option   ProductOption @relation(fields: [optionId], references: [id], onDelete: Cascade)
+  value    String
+  position Int           @default(0)
+
+  variantLinks VariantOptionValue[]
+
+  @@index([optionId])
+  @@map("product_option_values")
+}
+
+// SKU. Harga & stok hidup di sini — tidak pernah di Product.
+model Variant {
+  id                Int       @id @default(autoincrement())
+  productId         Int       @map("product_id")
+  product           Product   @relation(fields: [productId], references: [id], onDelete: Cascade)
+  sku               String    @unique
+  priceIdr          Int       @map("price_idr")
+  compareAtPriceIdr Int?      @map("compare_at_price_idr")
+  costIdr           Int?      @map("cost_idr")
+  weightGrams       Int       @map("weight_grams")
+  lengthCm          Int       @map("length_cm")
+  widthCm           Int       @map("width_cm")
+  heightCm          Int       @map("height_cm")
+  barcode           String?
+  isPreorder        Boolean   @default(false) @map("is_preorder")
+  preorderEtaDate   DateTime? @map("preorder_eta_date") @db.Date
+  preorderQuota     Int?      @map("preorder_quota")
+  isDefault         Boolean   @default(false) @map("is_default")
+  isActive          Boolean   @default(true) @map("is_active")
+  // Cache kolom untuk performa — dihitung ulang dari ledger via job. Ledger yang menang kalau beda.
+  stockOnHand       Int       @default(0) @map("stock_on_hand")
+
+  optionValues VariantOptionValue[]
+  images       ProductImage[]
+  movements    InventoryMovement[]
+  reservations StockReservation[]
+  orderItems   OrderItem[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([productId])
+  @@map("variants")
+}
+
+model VariantOptionValue {
+  variantId     Int                @map("variant_id")
+  variant       Variant            @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  optionValueId Int                @map("option_value_id")
+  optionValue   ProductOptionValue @relation(fields: [optionValueId], references: [id], onDelete: Cascade)
+
+  @@id([variantId, optionValueId])
+  @@map("variant_option_values")
+}
+
+model ProductImage {
+  id         Int      @id @default(autoincrement())
+  productId  Int      @map("product_id")
+  product    Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variantId  Int?     @map("variant_id")
+  variant    Variant? @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  storageKey String   @map("storage_key")
+  alt        String   @default("")
+  position   Int      @default(0)
+
+  @@index([productId])
+  @@index([variantId])
+  @@map("product_images")
+}
+
+model Collection {
+  id       Int            @id @default(autoincrement())
+  name     String
+  slug     String         @unique
+  type     CollectionType @default(manual)
+  ruleJson Json?          @map("rule_json")
+  position Int            @default(0)
+
+  products CollectionProduct[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("collections")
+}
+
+model CollectionProduct {
+  collectionId Int        @map("collection_id")
+  collection   Collection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+  productId    Int        @map("product_id")
+  product      Product    @relation(fields: [productId], references: [id], onDelete: Cascade)
+  position     Int        @default(0)
+
+  @@id([collectionId, productId])
+  @@map("collection_products")
+}
+
+// ─────────────────────────────────────────────────────────────
+// 3.2 Inventory — Ledger + Multi-Lokasi
+// ─────────────────────────────────────────────────────────────
+
+model Location {
+  id          Int     @id @default(autoincrement())
+  code        String  @unique
+  name        String
+  addressJson Json?   @map("address_json")
+  isDefault   Boolean @default(false) @map("is_default")
+  isActive    Boolean @default(true) @map("is_active")
+  isSellable  Boolean @default(true) @map("is_sellable")
+
+  movements    InventoryMovement[]
+  reservations StockReservation[]
+  orderItems   OrderItem[]
+
+  @@map("locations")
+}
+
+// Append-only. Stok TIDAK PERNAH di-UPDATE langsung.
+model InventoryMovement {
+  id            Int             @id @default(autoincrement())
+  variantId     Int             @map("variant_id")
+  variant       Variant         @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  locationId    Int             @map("location_id")
+  location      Location        @relation(fields: [locationId], references: [id])
+  delta         Int
+  reason        InventoryReason
+  referenceType String?         @map("reference_type")
+  referenceId   Int?            @map("reference_id")
+  note          String?
+  actorUserId   Int?            @map("actor_user_id")
+  actor         AdminUser?      @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+  createdAt     DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([variantId, locationId])
+  @@index([createdAt])
+  @@map("inventory_movements")
+}
+
+model StockReservation {
+  id         Int       @id @default(autoincrement())
+  variantId  Int       @map("variant_id")
+  variant    Variant   @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  locationId Int       @map("location_id")
+  location   Location  @relation(fields: [locationId], references: [id])
+  qty        Int
+  cartId     String    @map("cart_id")
+  expiresAt  DateTime  @map("expires_at") @db.Timestamptz(3)
+  releasedAt DateTime? @map("released_at") @db.Timestamptz(3)
+  orderId    Int?      @map("order_id")
+  order      Order?    @relation(fields: [orderId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([variantId, locationId, expiresAt])
+  @@index([cartId])
+  @@map("stock_reservations")
+}
+
+// ─────────────────────────────────────────────────────────────
+// 3.3 Order
+// ─────────────────────────────────────────────────────────────
+
+model Customer {
+  id              Int       @id @default(autoincrement())
+  email           String    @unique
+  phone           String?
+  passwordHash    String?   @map("password_hash")
+  emailVerifiedAt DateTime? @map("email_verified_at") @db.Timestamptz(3)
+  npwp            String?
+
+  orders  Order[]
+  reviews Review[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("customers")
+}
+
+model Order {
+  id                  Int             @id @default(autoincrement())
+  orderNumber         String          @unique @map("order_number")
+  customerId          Int?            @map("customer_id")
+  customer            Customer?       @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  email               String
+  phone               String
+  status              OrderStatus     @default(pending_payment)
+  fulfillmentType     FulfillmentType @map("fulfillment_type")
+  subtotalIdr         Int             @map("subtotal_idr")
+  discountIdr         Int             @default(0) @map("discount_idr")
+  shippingIdr         Int             @default(0) @map("shipping_idr")
+  taxIdr              Int             @default(0) @map("tax_idr")
+  grandTotalIdr       Int             @map("grand_total_idr")
+  // Snapshot tarif & faktor DPP saat transaksi (PRD §8.5) — jangan pernah baca dari StoreSetting untuk order lama.
+  taxConfigJson       Json            @map("tax_config_json")
+  taxPointDate        DateTime?       @map("tax_point_date") @db.Timestamptz(3)
+  shippingAddressJson Json            @map("shipping_address_json")
+  preorderEtaDate     DateTime?       @map("preorder_eta_date") @db.Date
+  internalNote        String?         @map("internal_note")
+
+  items          OrderItem[]
+  statusLogs     OrderStatusLog[]
+  payments       Payment[]
+  shipments      Shipment[]
+  reservations   StockReservation[]
+  redemptions    PromotionRedemption[]
+  refundRequests RefundRequest[]
+
+  placedAt  DateTime @default(now()) @map("placed_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([customerId])
+  @@index([status])
+  @@index([email])
+  @@map("orders")
+}
+
+// Snapshot nama produk, label varian, harga, pajak saat transaksi.
+// Jangan pernah join ke Product/Variant untuk menampilkan order lama.
+model OrderItem {
+  id              Int       @id @default(autoincrement())
+  orderId         Int       @map("order_id")
+  order           Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  variantId       Int?      @map("variant_id")
+  variant         Variant?  @relation(fields: [variantId], references: [id], onDelete: SetNull)
+  locationId      Int?      @map("location_id")
+  location        Location? @relation(fields: [locationId], references: [id])
+  productName     String    @map("product_name")
+  variantLabel    String    @map("variant_label")
+  sku             String
+  // Snapshot dari Product.tax_class saat transaksi — barang mewah/exempt tidak boleh ikut berubah kalau klasifikasi produk berubah belakangan.
+  taxClass        TaxClass  @default(standard) @map("tax_class")
+  unitPriceIdr    Int       @map("unit_price_idr")
+  qty             Int
+  lineTotalIdr    Int       @map("line_total_idr")
+  lineDiscountIdr Int       @default(0) @map("line_discount_idr")
+  lineTaxIdr      Int       @default(0) @map("line_tax_idr")
+  isPreorder      Boolean   @default(false) @map("is_preorder")
+
+  reviews Review[]
+
+  @@index([orderId])
+  @@index([variantId])
+  @@map("order_items")
+}
+
+model OrderStatusLog {
+  id          Int          @id @default(autoincrement())
+  orderId     Int          @map("order_id")
+  order       Order        @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  fromStatus  OrderStatus? @map("from_status")
+  toStatus    OrderStatus  @map("to_status")
+  actorUserId Int?         @map("actor_user_id")
+  actor       AdminUser?   @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+  note        String?
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([orderId])
+  @@map("order_status_logs")
+}
+
+// ─────────────────────────────────────────────────────────────
+// 3.4 Payment & Shipping
+// ─────────────────────────────────────────────────────────────
+
+model Payment {
+  id               Int           @id @default(autoincrement())
+  orderId          Int           @map("order_id")
+  order            Order         @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  gateway          String
+  gatewayReference String        @unique @map("gateway_reference")
+  method           String
+  amountIdr        Int           @map("amount_idr")
+  status           PaymentStatus @default(pending)
+  paidAt           DateTime?     @map("paid_at") @db.Timestamptz(3)
+  rawPayloadJson   Json?         @map("raw_payload_json")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([orderId])
+  @@map("payments")
+}
+
+model Shipment {
+  id                    Int       @id @default(autoincrement())
+  orderId               Int       @map("order_id")
+  order                 Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  courierCode           String    @map("courier_code")
+  serviceCode           String    @map("service_code")
+  serviceName           String    @map("service_name")
+  trackingNumber        String?   @map("tracking_number")
+  costIdr               Int       @map("cost_idr")
+  actualWeightGrams     Int       @map("actual_weight_grams")
+  volumetricWeightGrams Int       @map("volumetric_weight_grams")
+  chargeableWeightGrams Int       @map("chargeable_weight_grams")
+  status                String    @default("pending")
+  shippedAt             DateTime? @map("shipped_at") @db.Timestamptz(3)
+  deliveredAt           DateTime? @map("delivered_at") @db.Timestamptz(3)
+  rawTrackingJson       Json?     @map("raw_tracking_json")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([orderId])
+  @@map("shipments")
+}
+
+// ─────────────────────────────────────────────────────────────
+// 3.5 Promo
+// ─────────────────────────────────────────────────────────────
+
+model Promotion {
+  id                    Int                @id @default(autoincrement())
+  name                  String
+  code                  String?            @unique
+  type                  PromotionType
+  value                 Int
+  appliesTo             PromotionAppliesTo @default(all) @map("applies_to")
+  appliesToIdsJson      Json?              @map("applies_to_ids_json")
+  minSubtotalIdr        Int?               @map("min_subtotal_idr")
+  maxDiscountIdr        Int?               @map("max_discount_idr")
+  maxShippingSubsidyIdr Int?               @map("max_shipping_subsidy_idr")
+  excludesPreorder      Boolean            @default(true) @map("excludes_preorder")
+  startsAt              DateTime?          @map("starts_at") @db.Timestamptz(3)
+  endsAt                DateTime?          @map("ends_at") @db.Timestamptz(3)
+  usageLimitTotal       Int?               @map("usage_limit_total")
+  usageLimitPerCustomer Int?               @map("usage_limit_per_customer")
+  isStackable           Boolean            @default(false) @map("is_stackable")
+  isActive              Boolean            @default(true) @map("is_active")
+
+  redemptions PromotionRedemption[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("promotions")
+}
+
+model PromotionRedemption {
+  id          Int       @id @default(autoincrement())
+  promotionId Int       @map("promotion_id")
+  promotion   Promotion @relation(fields: [promotionId], references: [id], onDelete: Cascade)
+  orderId     Int       @map("order_id")
+  order       Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  customerId  Int?      @map("customer_id")
+  discountIdr Int       @map("discount_idr")
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([promotionId])
+  @@index([customerId])
+  @@map("promotion_redemptions")
+}
+
+// ─────────────────────────────────────────────────────────────
+// 3.6 Tampilan & Pengaturan
+// ─────────────────────────────────────────────────────────────
+
+model StoreSetting {
+  id                   Int     @id @default(1)
+  storeName            String  @map("store_name")
+  logoKey              String? @map("logo_key")
+  faviconKey           String? @map("favicon_key")
+  contactEmail         String? @map("contact_email")
+  contactPhone         String? @map("contact_phone")
+  whatsapp             String?
+  address              String?
+  socialLinksJson      Json?   @map("social_links_json")
+  policiesJson         Json?   @map("policies_json")
+  // { is_pkp, npwp, nominal_rate_percent, dpp_factor_numerator, dpp_factor_denominator, price_display_mode, shipping_is_taxable } — PRD §8.1
+  taxSettingsJson      Json    @map("tax_settings_json")
+  // { origin_address_json, handling_fee_idr, free_shipping_min_subtotal_idr } — PRD §7.1 modul Pengiriman
+  shippingSettingsJson Json?   @map("shipping_settings_json")
+
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("store_settings")
+}
+
+model Theme {
+  id          Int         @id @default(autoincrement())
+  status      ThemeStatus @default(draft)
+  tokensJson  Json        @map("tokens_json")
+  publishedAt DateTime?   @map("published_at") @db.Timestamptz(3)
+
+  sections HomepageSection[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("themes")
+}
+
+model HomepageSection {
+  id         Int     @id @default(autoincrement())
+  themeId    Int     @map("theme_id")
+  theme      Theme   @relation(fields: [themeId], references: [id], onDelete: Cascade)
+  type       String
+  position   Int     @default(0)
+  configJson Json    @map("config_json")
+  isVisible  Boolean @default(true) @map("is_visible")
+
+  @@index([themeId])
+  @@map("homepage_sections")
+}
+
+// Kredensial gateway pembayaran (PRD §7.1 modul Pembayaran) — Owner only.
+model PaymentGatewayConfig {
+  id                Int     @id @default(autoincrement())
+  provider          String  @unique // "midtrans" | "xendit"
+  environment       String  @default("sandbox") // sandbox | production
+  serverKey         String? @map("server_key")
+  clientKey         String? @map("client_key")
+  isActive          Boolean @default(false) @map("is_active")
+  activeMethodsJson Json?   @map("active_methods_json")
+
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("payment_gateway_configs")
+}
+
+// Kredensial aggregator kurir (PRD §7.1 modul Pengiriman) — Owner/Manager.
+model ShippingProviderConfig {
+  id          Int     @id @default(autoincrement())
+  provider    String  @unique // "biteship"
+  environment String  @default("sandbox")
+  apiKey      String? @map("api_key")
+  isActive    Boolean @default(false) @map("is_active")
+
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("shipping_provider_configs")
+}
+
+model ShippingCourier {
+  id          Int     @id @default(autoincrement())
+  courierCode String  @unique @map("courier_code")
+  name        String
+  isActive    Boolean @default(true) @map("is_active")
+
+  @@map("shipping_couriers")
+}
+
+// ─────────────────────────────────────────────────────────────
+// 3.7 Akun & Review
+// ─────────────────────────────────────────────────────────────
+
+model AdminUser {
+  id           Int       @id @default(autoincrement())
+  email        String    @unique
+  passwordHash String    @map("password_hash")
+  role         AdminRole
+  isActive     Boolean   @default(true) @map("is_active")
+  totpSecret   String?   @map("totp_secret")
+  lastLoginAt  DateTime? @map("last_login_at") @db.Timestamptz(3)
+
+  inventoryMovements InventoryMovement[]
+  orderStatusLogs    OrderStatusLog[]
+  auditLogs          AuditLog[]
+  approvedRefunds    RefundRequest[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("admin_users")
+}
+
+model AuditLog {
+  id          Int        @id @default(autoincrement())
+  actorUserId Int?       @map("actor_user_id")
+  actor       AdminUser? @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+  action      String
+  entityType  String     @map("entity_type")
+  entityId    String?    @map("entity_id")
+  beforeJson  Json?      @map("before_json")
+  afterJson   Json?      @map("after_json")
+  ipAddress   String?    @map("ip_address")
+  createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([entityType, entityId])
+  @@index([actorUserId])
+  @@map("audit_logs")
+}
+
+// Wajib terikat order_item_id — tanpa itu kolom review jadi tempat spam.
+model Review {
+  id          Int          @id @default(autoincrement())
+  productId   Int          @map("product_id")
+  product     Product      @relation(fields: [productId], references: [id], onDelete: Cascade)
+  orderItemId Int          @map("order_item_id")
+  orderItem   OrderItem    @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+  customerId  Int?         @map("customer_id")
+  customer    Customer?    @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  rating      Int
+  body        String?
+  status      ReviewStatus @default(pending)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@unique([orderItemId])
+  @@index([productId])
+  @@map("reviews")
+}
+
+// ─────────────────────────────────────────────────────────────
+// Retur & Refund manual (PRD §15.2) — wajib untuk VA/QRIS, tidak bisa lewat API gateway.
+// ─────────────────────────────────────────────────────────────
+
+model RefundRequest {
+  id                 Int                 @id @default(autoincrement())
+  orderId            Int                 @map("order_id")
+  order              Order               @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  bankName           String              @map("bank_name")
+  accountNumber      String              @map("account_number")
+  accountHolderName  String              @map("account_holder_name")
+  amountIdr          Int                 @map("amount_idr")
+  reason             String?
+  status             RefundRequestStatus @default(requested)
+  proofOfTransferKey String?             @map("proof_of_transfer_key")
+  approvedByUserId   Int?                @map("approved_by_user_id")
+  approvedBy         AdminUser?          @relation(fields: [approvedByUserId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([orderId])
+  @@map("refund_requests")
+}
+
+// ─────────────────────────────────────────────────────────────
+// Pencarian — PRD §4
+// ─────────────────────────────────────────────────────────────
+
+model SearchSynonym {
+  id       Int     @id @default(autoincrement())
+  term     String  @unique
+  mapsTo   String  @map("maps_to")
+  isActive Boolean @default(true) @map("is_active")
+
+  @@map("search_synonyms")
+}
+
+// Log semua query pencarian, terutama yang nihil hasil (PRD §4) — sumber tabel sinonim & daftar belanja produk.
+model SearchQueryLog {
+  id          Int      @id @default(autoincrement())
+  query       String
+  resultCount Int      @map("result_count")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([resultCount])
+  @@index([createdAt])
+  @@map("search_query_logs")
+}

@@ -1,0 +1,18 @@
+{
+  "name": "ndooo-ecommerce",
+  "private": true,
+  "workspaces": [
+    "admin",
+    "storefront",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev:admin": "npm run dev -w admin",
+    "dev:storefront": "npm run dev -w storefront",
+    "build": "npm run build -w @ndooo/db && npm run build -w admin && npm run build -w storefront",
+    "db:generate": "npm run db:generate -w @ndooo/db",
+    "db:migrate": "npm run db:migrate -w @ndooo/db",
+    "db:seed": "npm run db:seed -w @ndooo/db",
+    "db:studio": "npm run db:studio -w @ndooo/db"
+  }
+}
